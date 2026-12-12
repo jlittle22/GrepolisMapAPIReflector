@@ -5,6 +5,7 @@ mod canvas;
 mod minimap;
 mod offset_data;
 mod screenshot;
+mod world_config;
 
 use archive::Archive;
 use axum::{
@@ -66,6 +67,7 @@ async fn main() {
             post(handle_screenshot_upload).layer(DefaultBodyLimit::max(MAX_SCREENSHOT_SCENE)),
         )
         .route("/screenshots/{file}", get(handle_screenshot))
+        .route("/{server}/world-config.json", get(handle_world_config))
         .route("/{server}/history", get(handle_history))
         .route("/{server}/capture", get(handle_capture))
         .route("/{server}/minimap/{towns}", get(handle_minimap))
@@ -95,8 +97,12 @@ async fn main() {
 struct AppState {
     cache: RwLock<HashMap<String, CacheEntry>>,
     failed_cache: RwLock<HashMap<String, Instant>>,
+    /// Immutable per-world speed & unit config JSON, fetched once per world.
+    world_config_cache: RwLock<HashMap<String, Bytes>>,
     client: Client,
     cache_dir: PathBuf,
+    /// Persistent directory for write-once `{server}/world-config.json` (GCS mount if configured).
+    world_config_dir: PathBuf,
     /// rendered screenshots, `ID.png`
     screenshot_dir: PathBuf,
     archive: Option<Archive>,
@@ -113,7 +119,7 @@ impl AppState {
             .build()
             .expect("Failed to build reqwest client");
         // Set up the cache directory
-        let cache_dir = "./cache".into();
+        let cache_dir: PathBuf = "./cache".into();
         fs::create_dir_all(&cache_dir).await.unwrap();
         let archive = std::env::var_os("SNAPSHOT_DIR").map(|dir| {
             info!("archiving snapshots to {}", dir.to_string_lossy());
@@ -122,7 +128,9 @@ impl AppState {
         if archive.is_none() {
             info!("SNAPSHOT_DIR not set, snapshot archiving disabled");
         }
-        // next to the archive so screenshots outlive the container, see `SNAPSHOT_DIR`
+        // next to the archive so screenshots and immutable world configs outlive the container
+        let world_config_dir: PathBuf = std::env::var_os("SNAPSHOT_DIR")
+            .map_or_else(|| cache_dir.clone(), PathBuf::from);
         let screenshot_dir: PathBuf = std::env::var_os("SNAPSHOT_DIR").map_or_else(
             || "./screenshots".into(),
             |dir| PathBuf::from(dir).join("screenshots"),
@@ -131,8 +139,10 @@ impl AppState {
         Self {
             cache: RwLock::new(HashMap::new()),
             failed_cache: RwLock::new(HashMap::new()),
+            world_config_cache: RwLock::new(HashMap::new()),
             client,
             cache_dir,
+            world_config_dir,
             screenshot_dir,
             archive,
         }
@@ -194,6 +204,89 @@ async fn handle_history(
     };
     let snapshots = archive.timeline(&server).await;
     Json(History { server, snapshots }).into_response()
+}
+
+/// Immutable per-world speed & unit metadata, fetched once from Grepolis `units.json.gz`
+/// and stored permanently under `{world_config_dir}/{server}/world-config.json` + RAM.
+async fn handle_world_config(
+    Path(server): Path<String>,
+    Extension(state): Extension<Arc<AppState>>,
+) -> Response<Body> {
+    if !SERVER_REGEX.is_match(&server) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let server = server.to_ascii_lowercase();
+    let json_headers = [
+        (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+        (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+    ];
+
+    // 1. Permanent in-memory cache
+    if let Some(cached) = state.world_config_cache.read().await.get(&server).cloned() {
+        return (StatusCode::OK, json_headers, cached).into_response();
+    }
+
+    // 2. Write-once persistent storage (GCS FUSE mount or local cache)
+    if let Some(stored) = world_config::read_stored(&state.world_config_dir, &server).await {
+        let bytes = Bytes::from(stored);
+        state
+            .world_config_cache
+            .write()
+            .await
+            .insert(server.clone(), bytes.clone());
+        info!(
+            result = "success",
+            reason = "world-config disk cache",
+            server
+        );
+        return (StatusCode::OK, json_headers, bytes).into_response();
+    }
+
+    // 3. First time ever seeing this world: fetch units.json.gz once from Grepolis
+    let cache_key = format!("{server}/world-config.json");
+    if let Some(failed_at) = get_from_failed_cache(&state, &cache_key).await {
+        if failed_at.elapsed() < CACHE_EXPIRY {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    }
+
+    let Some((raw_bytes, _)) = fetch_upstream(&state, &server, "units.json.gz").await else {
+        update_failed_cache(&state, &cache_key).await;
+        warn!(result = "fail", reason = "units.json.gz upstream", server);
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+
+    let config = match world_config::parse_units_json(&server, &raw_bytes) {
+        Ok(cfg) => cfg,
+        Err(reason) => {
+            warn!(result = "fail", reason = "units.json parse", %reason, server);
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+
+    let Ok(serialized) = serde_json::to_vec(&config) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if let Err(err) = world_config::write_once(&state.world_config_dir, &server, &serialized).await
+    {
+        warn!(result = "warn", reason = "world-config persist failed", %err, server);
+    }
+
+    let bytes = Bytes::from(serialized);
+    state
+        .world_config_cache
+        .write()
+        .await
+        .insert(server.clone(), bytes.clone());
+    info!(
+        result = "success",
+        reason = "world-config fetched once",
+        server,
+        unit_speed = config.unit_speed,
+        world_speed = config.world_speed,
+        units = config.units.len()
+    );
+    (StatusCode::OK, json_headers, bytes).into_response()
 }
 
 async fn handle_capture(
