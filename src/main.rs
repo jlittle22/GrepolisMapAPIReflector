@@ -32,10 +32,14 @@ use tokio::{fs, sync::RwLock};
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
-const CACHE_EXPIRY: Duration = Duration::from_secs(15 * 60); // 15 minutes
+const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
+const DEFAULT_UPSTREAM_URL_TEMPLATE: &str = "https://{server}.grepolis.com/data/{datafile}";
+const DEFAULT_CACHE_DIR: &str = "./cache";
+const DEFAULT_CACHE_EXPIRY_SECS: u64 = 15 * 60; // 15 minutes
 /// `/capture` refetches anything older than this, so a scheduled capture always checks
 /// upstream instead of archiving whatever a visitor happened to leave in the cache.
-const CAPTURE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_CAPTURE_MAX_AGE_SECS: u64 = 5 * 60;
+const DEFAULT_LISTING_TTL_SECS: u64 = 60;
 const MAX_FILES_IN_RAM_CACHE: usize = 25;
 /// largest screenshot scene accepted, in bytes
 const MAX_SCREENSHOT_SCENE: usize = 8 * 1024 * 1024;
@@ -58,8 +62,10 @@ async fn main() {
     // let subscriber = tracing_subscriber::fmt().json().finish();
     // tracing::subscriber::set_global_default(subscriber).unwrap();
 
-    // Initialize the cache and HTTP client
-    let app_state = Arc::new(AppState::new().await);
+    // Initialize the config, cache, and HTTP client
+    let config = ReflectorConfig::from_env();
+    let listen_address = config.listen_addr.clone();
+    let app_state = Arc::new(AppState::new(config).await);
 
     // Build our application with a route
     let app = Router::new()
@@ -84,15 +90,85 @@ async fn main() {
         )
         .layer(Extension(app_state));
 
-    // run our app with hyper, listening globally on port 3000
-    let listen_address = "0.0.0.0:3000";
+    // run our app with hyper, listening globally on port 3000 by default
     info!("listening on {listen_address}");
-    let listener = tokio::net::TcpListener::bind(listen_address)
+    let listener = tokio::net::TcpListener::bind(&listen_address)
         .await
         .expect("Failed to build tokio TCP listener");
     axum::serve(listener, app)
         .await
         .expect("Failed to start axum server");
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReflectorConfig {
+    listen_addr: String,
+    upstream_url_template: String,
+    cache_dir: PathBuf,
+    cache_expiry: Duration,
+    capture_max_age: Duration,
+    listing_ttl: Duration,
+}
+
+impl ReflectorConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let non_empty = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let parse_secs = |key: &str, default_secs: u64| -> Duration {
+            match non_empty(key) {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(secs) => Duration::from_secs(secs),
+                    Err(err) => {
+                        warn!(
+                            env = key,
+                            value = %raw,
+                            %err,
+                            default_secs,
+                            "invalid duration env var; falling back to default"
+                        );
+                        Duration::from_secs(default_secs)
+                    }
+                },
+                None => Duration::from_secs(default_secs),
+            }
+        };
+
+        let listen_addr =
+            non_empty("LISTEN_ADDR").unwrap_or_else(|| DEFAULT_LISTEN_ADDR.to_owned());
+        let upstream_url_template = non_empty("UPSTREAM_URL_TEMPLATE")
+            .unwrap_or_else(|| DEFAULT_UPSTREAM_URL_TEMPLATE.to_owned());
+        let cache_dir = PathBuf::from(
+            non_empty("CACHE_DIR").unwrap_or_else(|| DEFAULT_CACHE_DIR.to_owned()),
+        );
+        let cache_expiry = parse_secs("CACHE_EXPIRY_SECS", DEFAULT_CACHE_EXPIRY_SECS);
+        let capture_max_age = parse_secs("CAPTURE_MAX_AGE_SECS", DEFAULT_CAPTURE_MAX_AGE_SECS);
+        let listing_ttl = parse_secs("LISTING_TTL_SECS", DEFAULT_LISTING_TTL_SECS);
+
+        Self {
+            listen_addr,
+            upstream_url_template,
+            cache_dir,
+            cache_expiry,
+            capture_max_age,
+            listing_ttl,
+        }
+    }
+
+    fn upstream_url(&self, server: &str, datafile: &str) -> String {
+        self.upstream_url_template
+            .replace("{server}", server)
+            .replace("{datafile}", datafile)
+    }
 }
 
 struct AppState {
@@ -101,7 +177,7 @@ struct AppState {
     /// Immutable per-world speed & unit config JSON, fetched once per world.
     world_config_cache: RwLock<HashMap<String, Bytes>>,
     client: Client,
-    cache_dir: PathBuf,
+    config: ReflectorConfig,
     /// Persistent directory for write-once `{server}/world-config.json` (GCS mount if configured).
     world_config_dir: PathBuf,
     /// rendered screenshots, `ID.png`
@@ -110,7 +186,7 @@ struct AppState {
 }
 
 impl AppState {
-    async fn new() -> Self {
+    async fn new(config: ReflectorConfig) -> Self {
         // Create the HTTP client with custom headers
         let client = Client::builder()
             .user_agent("YourCustomUserAgent")
@@ -120,18 +196,17 @@ impl AppState {
             .build()
             .expect("Failed to build reqwest client");
         // Set up the cache directory
-        let cache_dir: PathBuf = "./cache".into();
-        fs::create_dir_all(&cache_dir).await.unwrap();
+        fs::create_dir_all(&config.cache_dir).await.unwrap();
         let archive = std::env::var_os("SNAPSHOT_DIR").map(|dir| {
             info!("archiving snapshots to {}", dir.to_string_lossy());
-            Archive::new(dir.into())
+            Archive::with_listing_ttl(dir.into(), config.listing_ttl)
         });
         if archive.is_none() {
             info!("SNAPSHOT_DIR not set, snapshot archiving disabled");
         }
         // next to the archive so screenshots and immutable world configs outlive the container
         let world_config_dir: PathBuf = std::env::var_os("SNAPSHOT_DIR")
-            .map_or_else(|| cache_dir.clone(), PathBuf::from);
+            .map_or_else(|| config.cache_dir.clone(), PathBuf::from);
         let screenshot_dir: PathBuf = std::env::var_os("SNAPSHOT_DIR").map_or_else(
             || "./screenshots".into(),
             |dir| PathBuf::from(dir).join("screenshots"),
@@ -142,7 +217,7 @@ impl AppState {
             failed_cache: RwLock::new(HashMap::new()),
             world_config_cache: RwLock::new(HashMap::new()),
             client,
-            cache_dir,
+            config,
             world_config_dir,
             screenshot_dir,
             archive,
@@ -185,7 +260,7 @@ async fn handle_request(
     if let Some(at) = query.at {
         return snapshot_at(&state, &server, &datafile, at).await;
     }
-    match get_live(&state, &server, &datafile, CACHE_EXPIRY).await {
+    match get_live(&state, &server, &datafile, state.config.cache_expiry).await {
         Ok((data, last_modified)) => {
             (StatusCode::OK, last_modified_header(last_modified), data).into_response()
         }
@@ -246,7 +321,7 @@ async fn handle_world_config(
     // 3. First time ever seeing this world: fetch units.json.gz once from Grepolis
     let cache_key = format!("{server}/world-config.json");
     if let Some(failed_at) = get_from_failed_cache(&state, &cache_key).await {
-        if failed_at.elapsed() < CACHE_EXPIRY {
+        if failed_at.elapsed() < state.config.cache_expiry {
             return StatusCode::BAD_GATEWAY.into_response();
         }
     }
@@ -297,11 +372,12 @@ async fn handle_capture(
     if !SERVER_REGEX.is_match(&server) {
         return StatusCode::NOT_FOUND;
     }
+    let max_age = state.config.capture_max_age;
     let results = tokio::join!(
-        get_live(&state, &server, "players.txt", CAPTURE_MAX_AGE),
-        get_live(&state, &server, "alliances.txt", CAPTURE_MAX_AGE),
-        get_live(&state, &server, "towns.txt", CAPTURE_MAX_AGE),
-        get_live(&state, &server, "islands.txt", CAPTURE_MAX_AGE),
+        get_live(&state, &server, "players.txt", max_age),
+        get_live(&state, &server, "alliances.txt", max_age),
+        get_live(&state, &server, "towns.txt", max_age),
+        get_live(&state, &server, "islands.txt", max_age),
     );
     if [results.0, results.1, results.2, results.3]
         .iter()
@@ -388,9 +464,10 @@ async fn handle_minimap(
     if selected.len() > MAX_MINIMAP_TOWNS {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let max_age = state.config.cache_expiry;
     let (towns_txt, islands_txt) = tokio::join!(
-        get_live(&state, &server, "towns.txt", CACHE_EXPIRY),
-        get_live(&state, &server, "islands.txt", CACHE_EXPIRY),
+        get_live(&state, &server, "towns.txt", max_age),
+        get_live(&state, &server, "islands.txt", max_age),
     );
     let (Ok((towns_txt, _)), Ok((islands_txt, _))) = (towns_txt, islands_txt) else {
         return StatusCode::BAD_GATEWAY.into_response();
@@ -454,7 +531,7 @@ async fn get_live(
 
     // Check if there is a cached failure
     if let Some(failed_response) = get_from_failed_cache(state, &cache_key).await {
-        if failed_response.elapsed() < CACHE_EXPIRY {
+        if failed_response.elapsed() < state.config.cache_expiry {
             info!(result = "fail", reason = "cache", server, datafile);
             return Err(StatusCode::BAD_GATEWAY);
         }
@@ -561,7 +638,7 @@ async fn get_from_disk_cache(
     cache_key: &str,
     max_age: Duration,
 ) -> Option<(Bytes, u64)> {
-    let cache_path = state.cache_dir.join(cache_key);
+    let cache_path = state.config.cache_dir.join(cache_key);
     if let Ok(metadata) = fs::metadata(&cache_path).await {
         if metadata.is_file() {
             if let Ok(modified) = metadata.modified() {
@@ -595,7 +672,7 @@ async fn update_failed_cache(state: &AppState, cache_key: &str) {
 
 /// Returns the body and upstream's `Last-Modified` in unix seconds (now, if absent).
 async fn fetch_upstream(state: &AppState, server: &str, datafile: &str) -> Option<(Bytes, u64)> {
-    let url = format!("https://{server}.grepolis.com/data/{datafile}");
+    let url = state.config.upstream_url(server, datafile);
 
     // Perform the HTTP GET request with custom headers
     let response = state.client.get(&url).send().await.ok()?;
@@ -639,7 +716,7 @@ async fn update_ram_cache(state: &AppState, cache_key: &str, data: &Bytes, last_
 }
 
 async fn update_disk_cache(state: &AppState, cache_key: &str, data: &Bytes, last_modified: u64) {
-    let cache_path = state.cache_dir.join(cache_key);
+    let cache_path = state.config.cache_dir.join(cache_key);
     if let Some(parent) = cache_path.parent() {
         fs::create_dir_all(parent).await.ok();
     }
@@ -654,4 +731,79 @@ fn last_modified_path(cache_path: &std::path::Path) -> PathBuf {
     let mut path = cache_path.as_os_str().to_owned();
     path.push(".last-modified");
     path.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_uses_exact_production_defaults_when_unset() {
+        let cfg = ReflectorConfig::from_lookup(|_| None);
+        assert_eq!(cfg.listen_addr, "0.0.0.0:3000");
+        assert_eq!(
+            cfg.upstream_url_template,
+            "https://{server}.grepolis.com/data/{datafile}"
+        );
+        assert_eq!(cfg.cache_dir, PathBuf::from("./cache"));
+        assert_eq!(cfg.cache_expiry, Duration::from_secs(900));
+        assert_eq!(cfg.capture_max_age, Duration::from_secs(300));
+        assert_eq!(cfg.listing_ttl, Duration::from_secs(60));
+        assert_eq!(
+            cfg.upstream_url("us145", "players.txt"),
+            "https://us145.grepolis.com/data/players.txt"
+        );
+    }
+
+    #[test]
+    fn config_applies_valid_env_overrides() {
+        let cfg = ReflectorConfig::from_lookup(|key| match key {
+            "LISTEN_ADDR" => Some("127.0.0.1:4321".to_owned()),
+            "UPSTREAM_URL_TEMPLATE" => {
+                Some("http://127.0.0.1:9999/inst/a/{server}/data/{datafile}".to_owned())
+            }
+            "CACHE_DIR" => Some("/tmp/custom-cache".to_owned()),
+            "CACHE_EXPIRY_SECS" => Some("2".to_owned()),
+            "CAPTURE_MAX_AGE_SECS" => Some("0".to_owned()),
+            "LISTING_TTL_SECS" => Some("1".to_owned()),
+            _ => None,
+        });
+        assert_eq!(cfg.listen_addr, "127.0.0.1:4321");
+        assert_eq!(cfg.cache_dir, PathBuf::from("/tmp/custom-cache"));
+        assert_eq!(cfg.cache_expiry, Duration::from_secs(2));
+        assert_eq!(cfg.capture_max_age, Duration::from_secs(0));
+        assert_eq!(cfg.listing_ttl, Duration::from_secs(1));
+        assert_eq!(
+            cfg.upstream_url("en200", "units.json.gz"),
+            "http://127.0.0.1:9999/inst/a/en200/data/units.json.gz"
+        );
+    }
+
+    #[test]
+    fn config_falls_back_on_empty_or_invalid_values() {
+        let cfg = ReflectorConfig::from_lookup(|key| match key {
+            "LISTEN_ADDR" => Some("   ".to_owned()),
+            "UPSTREAM_URL_TEMPLATE" => Some(String::new()),
+            "CACHE_DIR" => Some(" ".to_owned()),
+            "CACHE_EXPIRY_SECS" => Some("not-a-number".to_owned()),
+            "CAPTURE_MAX_AGE_SECS" => Some("-5".to_owned()),
+            "LISTING_TTL_SECS" => Some("abc".to_owned()),
+            _ => None,
+        });
+        assert_eq!(cfg.listen_addr, DEFAULT_LISTEN_ADDR);
+        assert_eq!(cfg.upstream_url_template, DEFAULT_UPSTREAM_URL_TEMPLATE);
+        assert_eq!(cfg.cache_dir, PathBuf::from(DEFAULT_CACHE_DIR));
+        assert_eq!(
+            cfg.cache_expiry,
+            Duration::from_secs(DEFAULT_CACHE_EXPIRY_SECS)
+        );
+        assert_eq!(
+            cfg.capture_max_age,
+            Duration::from_secs(DEFAULT_CAPTURE_MAX_AGE_SECS)
+        );
+        assert_eq!(
+            cfg.listing_ttl,
+            Duration::from_secs(DEFAULT_LISTING_TTL_SECS)
+        );
+    }
 }

@@ -38,13 +38,20 @@ pub enum RecordOutcome {
 /// `{dir}/{server}/{file}/{lm}-{hash}.txt.gz`.
 pub struct Archive {
     dir: PathBuf,
+    listing_ttl: Duration,
     listings: RwLock<HashMap<(String, String), (Instant, Vec<Version>)>>,
 }
 
 impl Archive {
+    #[allow(dead_code)]
     pub fn new(dir: PathBuf) -> Self {
+        Self::with_listing_ttl(dir, LISTING_TTL)
+    }
+
+    pub fn with_listing_ttl(dir: PathBuf, listing_ttl: Duration) -> Self {
         Self {
             dir,
+            listing_ttl,
             listings: RwLock::new(HashMap::new()),
         }
     }
@@ -58,7 +65,7 @@ impl Archive {
     pub async fn versions(&self, server: &str, file: &str) -> Vec<Version> {
         let key = (server.to_owned(), file.to_owned());
         if let Some((listed_at, versions)) = self.listings.read().await.get(&key) {
-            if listed_at.elapsed() < LISTING_TTL {
+            if listed_at.elapsed() < self.listing_ttl {
                 return versions.clone();
             }
         }
@@ -350,6 +357,24 @@ mod tests {
         let other = Archive::new(dir.clone());
         assert_eq!(other.versions("us145", "towns.txt").await.len(), 2);
         assert_eq!(other.versions("us145", ISLANDS_FILE).await.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listing_ttl_override_picks_up_external_versions() {
+        let dir = std::env::temp_dir().join(format!("reflector-archive-ttl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let reader = Archive::with_listing_ttl(dir.clone(), Duration::from_millis(20));
+        let writer = Archive::new(dir.clone());
+
+        assert!(reader.versions("us145", "towns.txt").await.is_empty());
+        writer
+            .record("us145", "towns.txt", T0513_02, b"1,a,0\n")
+            .await
+            .unwrap();
+        // Still cached while under 20ms TTL, then refreshes once TTL elapses.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(reader.versions("us145", "towns.txt").await.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
