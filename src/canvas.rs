@@ -1,5 +1,7 @@
 //! A tiny RGB raster with just the drawing the minimap and screenshots need.
 
+use crate::font5x7;
+
 /// an RGB color plus alpha, 255 being opaque
 pub type Rgba = [u8; 4];
 
@@ -22,6 +24,14 @@ impl Canvas {
             height,
             pixels: background.repeat(width * height),
         }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
     }
 
     /// blend `color` over the pixel at `x`, `y` with `coverage` (0 to 1) of its alpha
@@ -85,6 +95,212 @@ impl Canvas {
                 let coverage = (outer + 0.5 - distance).min(distance - inner + 0.5);
                 self.blend(x, y, color, coverage);
             }
+        }
+    }
+
+    /// an anti-aliased butt-capped line segment of any orientation, clipped to the canvas
+    pub fn segment(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: Rgba) {
+        if color[3] == 0 || width <= 0.0 {
+            return;
+        }
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let len = dx.hypot(dy);
+        if !len.is_finite() || len <= f32::EPSILON {
+            return;
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let half_w = width / 2.0;
+        let reach = half_w + 1.5;
+        let min_x = (from.0.min(to.0) - reach).floor().max(0.0) as i64;
+        let max_x = (from.0.max(to.0) + reach).ceil().min(self.width as f32) as i64;
+        let min_y = (from.1.min(to.1) - reach).floor().max(0.0) as i64;
+        let max_y = (from.1.max(to.1) + reach).ceil().min(self.height as f32) as i64;
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+        for y in min_y..max_y {
+            let ry = y as f32 + 0.5 - from.1;
+            for x in min_x..max_x {
+                let rx = x as f32 + 0.5 - from.0;
+                let proj = rx * ux + ry * uy;
+                let perp = (rx * (-uy) + ry * ux).abs();
+                let cov_perp = (half_w + 0.5 - perp).clamp(0.0, 1.0);
+                let cov_along = (proj + 0.5).min(len - proj + 0.5).clamp(0.0, 1.0);
+                let cov = cov_perp * cov_along;
+                if cov > 0.0 {
+                    self.blend(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    /// an anti-aliased circle with optional translucent fill and solid or dashed outline,
+    /// strictly clipped to the canvas so large zoomed-in circles stay fast
+    #[allow(clippy::too_many_arguments)]
+    pub fn circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        fill: Rgba,
+        stroke: Rgba,
+        width: f32,
+        dash: Option<[f32; 2]>,
+    ) {
+        if radius <= 0.0 {
+            return;
+        }
+        let has_fill = fill[3] > 0;
+        let half_w = width.max(0.0) / 2.0;
+        let has_stroke = stroke[3] > 0 && half_w > 0.0;
+        if !has_fill && !has_stroke {
+            return;
+        }
+        let outer = radius + half_w + 1.0;
+        let min_x = (cx - outer).floor().max(0.0) as i64;
+        let max_x = (cx + outer).ceil().min(self.width as f32) as i64;
+        let min_y = (cy - outer).floor().max(0.0) as i64;
+        let max_y = (cy + outer).ceil().min(self.height as f32) as i64;
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+
+        let outer_sq = outer * outer;
+        let inner_band = (radius - half_w - 1.0).max(0.0);
+        let inner_band_sq = inner_band * inner_band;
+        let dash_spec = dash.filter(|&[d, g]| d > 0.0 && g > 0.0);
+
+        for y in min_y..max_y {
+            let dy = y as f32 + 0.5 - cy;
+            let dy_sq = dy * dy;
+            for x in min_x..max_x {
+                let dx = x as f32 + 0.5 - cx;
+                let dist_sq = dx * dx + dy_sq;
+                if dist_sq > outer_sq {
+                    continue;
+                }
+                if dist_sq < inner_band_sq {
+                    if has_fill {
+                        self.blend(x, y, fill, 1.0);
+                    }
+                    continue;
+                }
+                let dist = dist_sq.sqrt();
+                if has_fill {
+                    let fill_cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                    if fill_cov > 0.0 {
+                        self.blend(x, y, fill, fill_cov);
+                    }
+                }
+                if has_stroke {
+                    let radial_cov = (radius + half_w + 0.5 - dist)
+                        .min(dist - (radius - half_w) + 0.5)
+                        .clamp(0.0, 1.0);
+                    if radial_cov <= 0.0 {
+                        continue;
+                    }
+                    let stroke_cov = if let Some([dash_len, gap_len]) = dash_spec {
+                        let angle = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
+                        let period = dash_len + gap_len;
+                        let phase = (angle * radius).rem_euclid(period);
+                        let dash_cov = if phase <= dash_len {
+                            (phase + 0.5).min(dash_len - phase + 0.5).clamp(0.0, 1.0)
+                        } else {
+                            let outside = (phase - dash_len).min(period - phase);
+                            (0.5 - outside).clamp(0.0, 1.0)
+                        };
+                        radial_cov * dash_cov
+                    } else {
+                        radial_cov
+                    };
+                    if stroke_cov > 0.0 {
+                        self.blend(x, y, stroke, stroke_cov);
+                    }
+                }
+            }
+        }
+    }
+
+    /// an anti-aliased rounded rectangle with fill and border, clipped to the canvas
+    #[allow(clippy::too_many_arguments)]
+    pub fn rounded_rect(
+        &mut self,
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        corner_r: f32,
+        fill: Rgba,
+        stroke: Rgba,
+        border_w: f32,
+    ) {
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let half_w = width / 2.0;
+        let half_h = height / 2.0;
+        let cx = left + half_w;
+        let cy = top + half_h;
+        let radius = corner_r.clamp(0.0, half_w.min(half_h));
+        let bx = half_w - radius;
+        let by = half_h - radius;
+        let half_border = border_w.max(0.0) / 2.0;
+        let reach = half_border + 1.0;
+
+        let min_x = (left - reach).floor().max(0.0) as i64;
+        let max_x = (left + width + reach).ceil().min(self.width as f32) as i64;
+        let min_y = (top - reach).floor().max(0.0) as i64;
+        let max_y = (top + height + reach).ceil().min(self.height as f32) as i64;
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+
+        for py in min_y..max_y {
+            let qy = (py as f32 + 0.5 - cy).abs() - by;
+            for px in min_x..max_x {
+                let qx = (px as f32 + 0.5 - cx).abs() - bx;
+                let sd = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+                if fill[3] > 0 {
+                    let fill_cov = (0.5 - sd).clamp(0.0, 1.0);
+                    if fill_cov > 0.0 {
+                        self.blend(px, py, fill, fill_cov);
+                    }
+                }
+                if stroke[3] > 0 && half_border > 0.0 {
+                    let stroke_cov = (half_border + 0.5 - sd.abs()).clamp(0.0, 1.0);
+                    if stroke_cov > 0.0 {
+                        self.blend(px, py, stroke, stroke_cov);
+                    }
+                }
+            }
+        }
+    }
+
+    /// draw ASCII + middle-dot (`·`) text using the embedded 5x7 monospace bitmap font
+    pub fn bitmap_text_5x7(&mut self, x: f32, y: f32, text: &str, pixel_scale: usize, color: Rgba) {
+        if color[3] == 0 || pixel_scale == 0 {
+            return;
+        }
+        let scale = pixel_scale as f32;
+        let mut cursor_x = x.round();
+        let start_y = y.round();
+        let advance = (font5x7::GLYPH_ADVANCE * pixel_scale) as f32;
+
+        for ch in text.chars() {
+            let rows = font5x7::glyph(ch);
+            for (row_idx, &bits) in rows.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                let py = start_y + (row_idx * pixel_scale) as f32;
+                for col in 0..font5x7::GLYPH_WIDTH {
+                    if bits & (0b1_0000 >> col) != 0 {
+                        let px = cursor_x + (col * pixel_scale) as f32;
+                        self.rect(px, py, px + scale, py + scale, color);
+                    }
+                }
+            }
+            cursor_x += advance;
         }
     }
 

@@ -2,6 +2,7 @@
 
 mod archive;
 mod canvas;
+mod font5x7;
 mod minimap;
 mod offset_data;
 mod screenshot;
