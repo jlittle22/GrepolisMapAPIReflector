@@ -395,26 +395,72 @@ impl Canvas {
         self.rect(w - 1.0, 0.0, w, h, color);
     }
 
-    #[allow(clippy::many_single_char_names)]
-    /// draw `image` scaled into the rectangle at `x`, `y` of `w` by `h`, sampling the nearest
-    /// source pixel
-    pub fn image(&mut self, image: &RgbaImage, x: f32, y: f32, w: f32, h: f32) {
+    #[allow(
+        clippy::many_single_char_names,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    /// Draw `image` scaled smoothly into `(x, y, w, h)` using premultiplied-alpha area/bilinear
+    /// resampling (eliminates jagged downscaling and dark/light transparent edge halos).
+    pub fn image_smooth(&mut self, image: &RgbaImage, x: f32, y: f32, w: f32, h: f32) {
         if image.width == 0 || image.height == 0 || w <= 0.0 || h <= 0.0 {
             return;
         }
-        for py in y.floor() as i64..(y + h).ceil() as i64 {
-            for px in x.floor() as i64..(x + w).ceil() as i64 {
-                let u = ((px as f32 + 0.5 - x) / w * image.width as f32).floor();
-                let v = ((py as f32 + 0.5 - y) / h * image.height as f32).floor();
-                if u < 0.0 || v < 0.0 {
+        let x_start = (x.floor() as i64).max(0);
+        let x_end = ((x + w).ceil() as i64).min(self.width as i64);
+        let y_start = (y.floor() as i64).max(0);
+        let y_end = ((y + h).ceil() as i64).min(self.height as i64);
+        let iw = image.width as f32;
+        let ih = image.height as f32;
+
+        for py in y_start..y_end {
+            let v0 = (py as f32 - y) / h * ih;
+            let v1 = (py as f32 + 1.0 - y) / h * ih;
+            for px in x_start..x_end {
+                let u0 = (px as f32 - x) / w * iw;
+                let u1 = (px as f32 + 1.0 - x) / w * iw;
+                let (pr, pg, pb, a) = sample_rgba_premul(image, u0, v0, u1, v1);
+                if a <= 0.001 {
                     continue;
                 }
-                let (u, v) = (u as usize, v as usize);
-                if u < image.width && v < image.height {
-                    let i = (v * image.width + u) * 4;
-                    let p = &image.pixels[i..i + 4];
-                    self.blend(px, py, [p[0], p[1], p[2], p[3]], 1.0);
+                let inv_a = 1.0 / a;
+                let r = (pr * inv_a).clamp(0.0, 255.0).round() as u8;
+                let g = (pg * inv_a).clamp(0.0, 255.0).round() as u8;
+                let b = (pb * inv_a).clamp(0.0, 255.0).round() as u8;
+                self.blend(px, py, [r, g, b, 255], a);
+            }
+        }
+    }
+
+    #[allow(
+        clippy::many_single_char_names,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss
+    )]
+    /// Draw an alpha mask (`mask`) scaled smoothly into `(x, y, w, h)` tinted to `tint`.
+    pub fn tinted_mask(&mut self, mask: &RgbaImage, x: f32, y: f32, w: f32, h: f32, tint: Rgba) {
+        if mask.width == 0 || mask.height == 0 || w <= 0.0 || h <= 0.0 || tint[3] == 0 {
+            return;
+        }
+        let x_start = (x.floor() as i64).max(0);
+        let x_end = ((x + w).ceil() as i64).min(self.width as i64);
+        let y_start = (y.floor() as i64).max(0);
+        let y_end = ((y + h).ceil() as i64).min(self.height as i64);
+        let iw = mask.width as f32;
+        let ih = mask.height as f32;
+
+        for py in y_start..y_end {
+            let v0 = (py as f32 - y) / h * ih;
+            let v1 = (py as f32 + 1.0 - y) / h * ih;
+            for px in x_start..x_end {
+                let u0 = (px as f32 - x) / w * iw;
+                let u1 = (px as f32 + 1.0 - x) / w * iw;
+                let a = sample_alpha(mask, u0, v0, u1, v1);
+                if a <= 0.001 {
+                    continue;
                 }
+                self.blend(px, py, tint, a);
             }
         }
     }
@@ -433,6 +479,157 @@ impl Canvas {
     }
 }
 
+/// Premultiplied-alpha area integration (downscaling) or bilinear sampling (upscaling) over `[u0, u1] x [v0, v1]`.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn sample_rgba_premul(image: &RgbaImage, u0: f32, v0: f32, u1: f32, v1: f32) -> (f32, f32, f32, f32) {
+    let du = u1 - u0;
+    let dv = v1 - v0;
+    if du <= 0.0 || dv <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
+    // Bilinear path when upscaling on either axis
+    if du < 1.0 || dv < 1.0 {
+        let u = (u0 + u1) * 0.5 - 0.5;
+        let v = (v0 + v1) * 0.5 - 0.5;
+        let x0 = u.floor() as i64;
+        let y0 = v.floor() as i64;
+        let fx = u - x0 as f32;
+        let fy = v - y0 as f32;
+        let fetch = |sx: i64, sy: i64| -> (f32, f32, f32, f32) {
+            if sx < 0 || sy < 0 || sx >= image.width as i64 || sy >= image.height as i64 {
+                return (0.0, 0.0, 0.0, 0.0);
+            }
+            let i = (sy as usize * image.width + sx as usize) * 4;
+            let a = f32::from(image.pixels[i + 3]) / 255.0;
+            (
+                f32::from(image.pixels[i]) * a,
+                f32::from(image.pixels[i + 1]) * a,
+                f32::from(image.pixels[i + 2]) * a,
+                a,
+            )
+        };
+        let p00 = fetch(x0, y0);
+        let p10 = fetch(x0 + 1, y0);
+        let p01 = fetch(x0, y0 + 1);
+        let p11 = fetch(x0 + 1, y0 + 1);
+        let w00 = (1.0 - fx) * (1.0 - fy);
+        let w10 = fx * (1.0 - fy);
+        let w01 = (1.0 - fx) * fy;
+        let w11 = fx * fy;
+        return (
+            p00.0 * w00 + p10.0 * w10 + p01.0 * w01 + p11.0 * w11,
+            p00.1 * w00 + p10.1 * w10 + p01.1 * w01 + p11.1 * w11,
+            p00.2 * w00 + p10.2 * w10 + p01.2 * w01 + p11.2 * w11,
+            p00.3 * w00 + p10.3 * w10 + p01.3 * w01 + p11.3 * w11,
+        );
+    }
+
+    // Exact area box integration for crisp anti-aliased downscaling
+    let sx0 = (u0.floor() as i64).max(0);
+    let sx1 = (u1.ceil() as i64).min(image.width as i64);
+    let sy0 = (v0.floor() as i64).max(0);
+    let sy1 = (v1.ceil() as i64).min(image.height as i64);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
+    let inv_area = 1.0 / (du * dv);
+    let (mut pr, mut pg, mut pb, mut pa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for sy in sy0..sy1 {
+        let wy = (v1.min((sy + 1) as f32) - v0.max(sy as f32)).max(0.0);
+        if wy <= 0.0 {
+            continue;
+        }
+        let row = sy as usize * image.width;
+        for sx in sx0..sx1 {
+            let wx = (u1.min((sx + 1) as f32) - u0.max(sx as f32)).max(0.0);
+            if wx <= 0.0 {
+                continue;
+            }
+            let w = wx * wy;
+            let i = (row + sx as usize) * 4;
+            let a = f32::from(image.pixels[i + 3]) / 255.0;
+            let wa = w * a;
+            pr += f32::from(image.pixels[i]) * wa;
+            pg += f32::from(image.pixels[i + 1]) * wa;
+            pb += f32::from(image.pixels[i + 2]) * wa;
+            pa += wa;
+        }
+    }
+    (pr * inv_area, pg * inv_area, pb * inv_area, (pa * inv_area).clamp(0.0, 1.0))
+}
+
+/// Smooth area/bilinear alpha-only sampler for monochrome alpha-mask wordmarks.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn sample_alpha(mask: &RgbaImage, u0: f32, v0: f32, u1: f32, v1: f32) -> f32 {
+    let du = u1 - u0;
+    let dv = v1 - v0;
+    if du <= 0.0 || dv <= 0.0 {
+        return 0.0;
+    }
+
+    if du < 1.0 || dv < 1.0 {
+        let u = (u0 + u1) * 0.5 - 0.5;
+        let v = (v0 + v1) * 0.5 - 0.5;
+        let x0 = u.floor() as i64;
+        let y0 = v.floor() as i64;
+        let fx = u - x0 as f32;
+        let fy = v - y0 as f32;
+        let fetch = |sx: i64, sy: i64| -> f32 {
+            if sx < 0 || sy < 0 || sx >= mask.width as i64 || sy >= mask.height as i64 {
+                return 0.0;
+            }
+            let i = (sy as usize * mask.width + sx as usize) * 4;
+            f32::from(mask.pixels[i + 3]) / 255.0
+        };
+        return (fetch(x0, y0) * (1.0 - fx) * (1.0 - fy)
+            + fetch(x0 + 1, y0) * fx * (1.0 - fy)
+            + fetch(x0, y0 + 1) * (1.0 - fx) * fy
+            + fetch(x0 + 1, y0 + 1) * fx * fy)
+            .clamp(0.0, 1.0);
+    }
+
+    let sx0 = (u0.floor() as i64).max(0);
+    let sx1 = (u1.ceil() as i64).min(mask.width as i64);
+    let sy0 = (v0.floor() as i64).max(0);
+    let sy1 = (v1.ceil() as i64).min(mask.height as i64);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return 0.0;
+    }
+
+    let inv_area = 1.0 / (du * dv);
+    let mut acc = 0.0f32;
+    for sy in sy0..sy1 {
+        let wy = (v1.min((sy + 1) as f32) - v0.max(sy as f32)).max(0.0);
+        if wy <= 0.0 {
+            continue;
+        }
+        let row = sy as usize * mask.width;
+        for sx in sx0..sx1 {
+            let wx = (u1.min((sx + 1) as f32) - u0.max(sx as f32)).max(0.0);
+            if wx <= 0.0 {
+                continue;
+            }
+            let i = (row + sx as usize) * 4;
+            acc += wx * wy * (f32::from(mask.pixels[i + 3]) / 255.0);
+        }
+    }
+    (acc * inv_area).clamp(0.0, 1.0)
+}
+
 /// a decoded 8-bit RGBA image, e.g. the logo
 pub struct RgbaImage {
     width: usize,
@@ -441,6 +638,23 @@ pub struct RgbaImage {
 }
 
 impl RgbaImage {
+    #[cfg(test)]
+    pub fn from_rgba(width: usize, height: usize, pixels: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
     /// decode an 8-bit RGBA PNG
     pub fn decode_png(bytes: &[u8]) -> Option<Self> {
         let mut reader = png::Decoder::new(bytes).read_info().ok()?;

@@ -15,11 +15,13 @@
 //! polys 5870801a 587080ff 1
 //! 500 290 530 288 534 310 502 315
 //! logo 8 8 46.7 48
+//! brand 12 12 36 0b111be0 8fc73e7a 1.25 f8fafcff
 //! ```
 //!
 //! `line` supports horizontal, vertical, and arbitrary diagonal segments with an optional
 //! dash and gap length. `circle` draws a filled and/or stroked (solid or dashed) circle,
-//! `pill` draws a rounded text badge with a built-in 5x7 bitmap font. `dots` and `rings`
+//! `pill` draws a rounded text badge with a built-in 5x7 bitmap font, and `brand` draws the
+//! unified `[Logo] grasstouchers.gg` badge with smooth premultiplied-alpha resampling. `dots` and `rings`
 //! apply to the `X Y` lines that follow them, `polys` (fill, outline color and width) to
 //! the lines of `X Y X Y ...` corners that follow it, one convex polygon each. Colors are
 //! `RRGGBBAA`.
@@ -50,10 +52,20 @@ const MAX_CIRCLE_RADIUS: f32 = 20_000.0;
 const MAX_PILLS: usize = 16;
 /// maximum character length for a single `pill` label
 const MAX_PILL_TEXT_LEN: usize = 120;
+/// most `brand` lockups one scene may draw
+const MAX_BRANDS: usize = 4;
+/// most legacy `logo` stamps one scene may draw
+const MAX_LOGOS: usize = 8;
+/// Aspect ratio (`width / height`) of `grass_touchers_logo.png` (`140 x 144`).
+const LOGO_ASPECT: f32 = 140.0 / 144.0;
+/// Fallback aspect ratio of `grasstouchers_wordmark.png` (`567 x 74`).
+const WORDMARK_FALLBACK_ASPECT: f32 = 567.0 / 74.0;
 
 lazy_static! {
     static ref LOGO: Option<RgbaImage> =
         RgbaImage::decode_png(include_bytes!("../assets/grass_touchers_logo.png"));
+    static ref WORDMARK: Option<RgbaImage> =
+        RgbaImage::decode_png(include_bytes!("../assets/grasstouchers_wordmark.png"));
 }
 
 /// The id a scene is stored under: the first 16 hex digits of its SHA-256, so the map can
@@ -77,7 +89,7 @@ enum Points {
 }
 
 /// Render `scene` to a PNG. `Err` says what's wrong with it.
-#[allow(clippy::many_single_char_names)]
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
 pub fn render(scene: &str) -> Result<Vec<u8>, String> {
     let mut lines = scene.lines();
     if lines.next() != Some(HEADER) {
@@ -98,8 +110,20 @@ pub fn render(scene: &str) -> Result<Vec<u8>, String> {
     };
 
     let mut points = Points::None;
-    let (mut point_count, mut line_count, mut polygon_count, mut circle_count, mut pill_count) =
-        (0, 0, 0, 0, 0);
+    let (
+        mut point_count,
+        mut line_count,
+        mut polygon_count,
+        mut circle_count,
+        mut pill_count,
+        mut logo_count,
+        mut brand_count,
+    ) = (0, 0, 0, 0, 0, 0, 0);
+
+    // Pre-scan for any `brand` lockup so floating `pill` commands drawn earlier avoid the full
+    // `[Logo] grasstouchers.gg` badge while the brand itself paints cleanly on top at the end.
+    #[allow(clippy::cast_precision_loss)]
+    let brand_clear = find_brand_clearance(scene, canvas.width() as f32, canvas.height() as f32);
 
     for (number, line) in lines.enumerate() {
         let fail = |what: &str| format!("line {}: {what}", number + 3);
@@ -108,7 +132,7 @@ pub fn render(scene: &str) -> Result<Vec<u8>, String> {
             if pill_count > MAX_PILLS {
                 return Err(fail("too many pills"));
             }
-            draw_pill(&mut canvas, rest).map_err(|e| fail(&e))?;
+            draw_pill(&mut canvas, rest, brand_clear).map_err(|e| fail(&e))?;
             continue;
         }
         let words: Vec<&str> = line.split(' ').collect();
@@ -156,12 +180,23 @@ pub fn render(scene: &str) -> Result<Vec<u8>, String> {
                 );
             }
             ["logo", x, y, w, h] => {
+                logo_count += 1;
+                if logo_count > MAX_LOGOS {
+                    return Err(fail("too many logos"));
+                }
                 let [x, y, w, h] = numbers([x, y, w, h]).ok_or_else(|| fail("bad logo"))?;
                 #[allow(clippy::cast_precision_loss)]
                 let max = MAX_SIZE as f32;
                 if let Some(logo) = LOGO.as_ref() {
-                    canvas.image(logo, x, y, w.min(max), h.min(max));
+                    canvas.image_smooth(logo, x, y, w.min(max), h.min(max));
                 }
+            }
+            ["brand", ref args @ ..] => {
+                brand_count += 1;
+                if brand_count > MAX_BRANDS {
+                    return Err(fail("too many brand badges"));
+                }
+                draw_brand(&mut canvas, args).map_err(|e| fail(&e))?;
             }
             ref corners if matches!(points, Points::Polygons(..)) => {
                 let Points::Polygons(fill, stroke, width) = points else {
@@ -427,13 +462,195 @@ fn diagonal_line(
     }
 }
 
+/// Parsed `brand X Y H BG BORDER BORDER_W TEXT` parameters.
+struct BrandArgs {
+    x: f32,
+    y: f32,
+    h: f32,
+    bg: Rgba,
+    border: Rgba,
+    border_w: f32,
+    text: Rgba,
+}
+
+/// Deterministic clamped geometry for the unified `[Logo] grasstouchers.gg` lockup.
+struct BrandLayout {
+    px: f32,
+    py: f32,
+    pw: f32,
+    ph: f32,
+    corner_r: f32,
+    logo_x: f32,
+    logo_y: f32,
+    logo_w: f32,
+    logo_h: f32,
+    wm_x: f32,
+    wm_y: f32,
+    wm_w: f32,
+    wm_h: f32,
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn wordmark_aspect() -> f32 {
+    WORDMARK
+        .as_ref()
+        .filter(|w| w.height() > 0)
+        .map_or(WORDMARK_FALLBACK_ASPECT, |w| w.width() as f32 / w.height() as f32)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn parse_brand_args(args: &[&str]) -> Result<BrandArgs, String> {
+    let [x, y, h, bg, border, border_w, text] = args else {
+        return Err("bad brand".to_owned());
+    };
+    let [x, y, h, border_w] = numbers([*x, *y, *h, *border_w]).ok_or("bad brand numbers")?;
+    if h <= 0.0 || h > MAX_SIZE as f32 {
+        return Err("brand height out of range".to_owned());
+    }
+    if border_w < 0.0 {
+        return Err("bad brand border width".to_owned());
+    }
+    Ok(BrandArgs {
+        x,
+        y,
+        h,
+        bg: color(bg)?,
+        border: color(border)?,
+        border_w: border_w.clamp(0.0, 10.0),
+        text: color(text)?,
+    })
+}
+
+fn compute_brand_layout(
+    x: f32,
+    y: f32,
+    h: f32,
+    canvas_w: f32,
+    canvas_h: f32,
+    wm_aspect: f32,
+) -> BrandLayout {
+    let margin = (h * 0.25).clamp(2.0, 12.0).min((canvas_w.min(canvas_h) * 0.1).max(1.0));
+    let pad_y_ratio = 0.14;
+    let pad_left_ratio = 0.24;
+    let pad_right_ratio = 0.30;
+    let logo_height_ratio = 1.0 - 2.0 * pad_y_ratio;
+    let logo_width_ratio = logo_height_ratio * LOGO_ASPECT;
+    let gap_ratio = 0.20;
+    let wordmark_height_ratio = 0.46;
+    let wordmark_width_ratio = wordmark_height_ratio * wm_aspect;
+    let total_w_ratio =
+        pad_left_ratio + logo_width_ratio + gap_ratio + wordmark_width_ratio + pad_right_ratio;
+
+    let max_h_by_h = (canvas_h - 2.0 * margin).max(4.0);
+    let max_h_by_w = (canvas_w - 2.0 * margin).max(4.0) / total_w_ratio;
+    let ph = h.min(max_h_by_h).min(max_h_by_w).max(4.0);
+    let pw = (ph * total_w_ratio).min(canvas_w);
+
+    let max_x = (canvas_w - pw - margin).max(margin);
+    let max_y = (canvas_h - ph - margin).max(margin);
+    let px = x.clamp(margin, max_x);
+    let py = y.clamp(margin, max_y);
+
+    let logo_h = ph * logo_height_ratio;
+    let logo_w = logo_h * LOGO_ASPECT;
+    let logo_x = px + ph * pad_left_ratio;
+    let logo_y = py + (ph - logo_h) * 0.5;
+
+    let wm_h = ph * wordmark_height_ratio;
+    let wm_w = wm_h * wm_aspect;
+    let wm_x = logo_x + logo_w + ph * gap_ratio;
+    // Slight upward optical nudge (-1.5% of badge height) centers lowercase x-height against the logo
+    let wm_y = py + (ph - wm_h) * 0.5 - ph * 0.015;
+    let corner_r = (ph * 0.28).min(ph * 0.5);
+
+    BrandLayout {
+        px,
+        py,
+        pw,
+        ph,
+        corner_r,
+        logo_x,
+        logo_y,
+        logo_w,
+        logo_h,
+        wm_x,
+        wm_y,
+        wm_w,
+        wm_h,
+    }
+}
+
+/// Reserved 2D AABB `[x0, y0, x1, y1]` around a `brand` lockup (including breathing margin).
+fn find_brand_clearance(scene: &str, canvas_w: f32, canvas_h: f32) -> Option<(f32, f32, f32, f32)> {
+    let wm_aspect = wordmark_aspect();
+    for line in scene.lines().skip(2) {
+        let Some(rest) = line.strip_prefix("brand ") else {
+            continue;
+        };
+        let words: Vec<&str> = rest.split(' ').collect();
+        if let Ok(args) = parse_brand_args(&words) {
+            let layout = compute_brand_layout(args.x, args.y, args.h, canvas_w, canvas_h, wm_aspect);
+            let pad = (layout.ph * 0.22).clamp(4.0, 14.0);
+            return Some((
+                (layout.px - pad).max(0.0).floor(),
+                (layout.py - pad).max(0.0).floor(),
+                (layout.px + layout.pw + pad).round(),
+                (layout.py + layout.ph + pad).round(),
+            ));
+        }
+    }
+    None
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn draw_brand(canvas: &mut Canvas, args: &[&str]) -> Result<(), String> {
+    let parsed = parse_brand_args(args)?;
+    let layout = compute_brand_layout(
+        parsed.x,
+        parsed.y,
+        parsed.h,
+        canvas.width() as f32,
+        canvas.height() as f32,
+        wordmark_aspect(),
+    );
+
+    canvas.rounded_rect(
+        layout.px,
+        layout.py,
+        layout.pw,
+        layout.ph,
+        layout.corner_r,
+        parsed.bg,
+        parsed.border,
+        parsed.border_w,
+    );
+    if let Some(logo) = LOGO.as_ref() {
+        canvas.image_smooth(logo, layout.logo_x, layout.logo_y, layout.logo_w, layout.logo_h);
+    }
+    if let Some(wordmark) = WORDMARK.as_ref() {
+        canvas.tinted_mask(
+            wordmark,
+            layout.wm_x,
+            layout.wm_y,
+            layout.wm_w,
+            layout.wm_h,
+            parsed.text,
+        );
+    }
+    Ok(())
+}
+
 /// Parse and render a `pill x y bg border borderWidth textColor scale <text...>` badge.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss
 )]
-fn draw_pill(canvas: &mut Canvas, rest: &str) -> Result<(), String> {
+fn draw_pill(
+    canvas: &mut Canvas,
+    rest: &str,
+    brand_clear: Option<(f32, f32, f32, f32)>,
+) -> Result<(), String> {
     let mut parts = rest.splitn(8, ' ');
     let (Some(x), Some(y), Some(bg), Some(border), Some(border_w), Some(text_rgba), Some(scale), Some(raw_text)) = (
         parts.next(),
@@ -509,13 +726,17 @@ fn draw_pill(canvas: &mut Canvas, rest: &str) -> Result<(), String> {
     let mut px = x.clamp(margin, max_x);
     let mut py = y.clamp(margin, max_y);
 
-    // Avoid overlapping the top-left Grass Touchers watermark logo (`10, 10, 48, 48` * scale).
-    let logo_clear = (66.0 * scale).round();
-    if px < logo_clear && py < logo_clear {
-        if logo_clear <= max_x {
-            px = logo_clear;
-        } else if logo_clear <= max_y {
-            py = logo_clear;
+    // Avoid overlapping the Grass Touchers brand lockup AABB (or legacy 48x48 top-left logo).
+    let (bx0, by0, bx1, by1) = brand_clear.unwrap_or_else(|| {
+        let logo_clear = (66.0 * scale).round();
+        (0.0, 0.0, logo_clear, logo_clear)
+    });
+    let overlaps_brand = px < bx1 && px + pill_w > bx0 && py < by1 && py + pill_h > by0;
+    if overlaps_brand {
+        if bx1 <= max_x {
+            px = bx1;
+        } else if by1 <= max_y {
+            py = by1;
         }
     }
 
@@ -647,5 +868,172 @@ mod tests {
             many_pills.push_str("pill 5 5 000000ff ffffffff 1 ffffffff 1.0 ok\n");
         }
         assert!(render(&many_pills).is_err());
+    }
+
+    #[test]
+    fn renders_unified_brand_badge_in_dark_and_light_modes() {
+        assert!(LOGO.is_some(), "embedded grass_touchers_logo.png must decode");
+        assert!(WORDMARK.is_some(), "embedded grasstouchers_wordmark.png must decode");
+
+        // Dark mode render
+        let dark_scene = "gtmap-screenshot 1\n\
+            size 600 300 0f1722\n\
+            brand 12 12 36 0b111be0 8fc73e7a 1.25 f8fafcff\n";
+        let dark_png = render(dark_scene).unwrap();
+        assert_eq!(&dark_png[1..4], b"PNG");
+
+        let decode = |png_bytes: &[u8]| -> Vec<u8> {
+            let mut dec = png::Decoder::new(png_bytes).read_info().unwrap();
+            let mut buf = vec![0; dec.output_buffer_size()];
+            dec.next_frame(&mut buf).unwrap();
+            buf
+        };
+        let dark_buf = decode(&dark_png);
+        let dark_px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 600 + x) * 3;
+            [dark_buf[i], dark_buf[i + 1], dark_buf[i + 2]]
+        };
+        // Logo region (~x 20..46, y 17..43) must contain signature Grass Touchers green pixels
+        let has_logo_green = (17..44).any(|y| {
+            (20..48).any(|x| {
+                let p = dark_px(x, y);
+                p[1] > 140 && p[1] > p[2] + 60
+            })
+        });
+        assert!(has_logo_green, "expected Grass Touchers green logo pixels in dark brand badge");
+        // Wordmark region (~x 54..180, y 18..42) must contain crisp bright white text pixels
+        let has_white_wordmark = (18..42).any(|y| {
+            (54..182).any(|x| {
+                let p = dark_px(x, y);
+                p[0] > 200 && p[1] > 200 && p[2] > 200
+            })
+        });
+        assert!(has_white_wordmark, "expected bright grasstouchers.gg wordmark pixels in dark mode");
+
+        // Light mode render
+        let light_scene = "gtmap-screenshot 1\n\
+            size 600 300 d6e4f0\n\
+            brand 12 12 36 ffffffeb 04785773 1.25 0f172aff\n";
+        let light_png = render(light_scene).unwrap();
+        let light_buf = decode(&light_png);
+        let light_px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 600 + x) * 3;
+            [light_buf[i], light_buf[i + 1], light_buf[i + 2]]
+        };
+        // Wordmark region on white pill must contain crisp dark slate text pixels
+        let has_dark_wordmark = (18..42).any(|y| {
+            (54..182).any(|x| {
+                let p = light_px(x, y);
+                p[0] < 45 && p[1] < 55 && p[2] < 75
+            })
+        });
+        assert!(has_dark_wordmark, "expected dark slate grasstouchers.gg wordmark pixels in light mode");
+    }
+
+    #[test]
+    fn brand_shrinks_safely_on_tiny_canvas_and_rejects_bad_inputs() {
+        let tiny = "gtmap-screenshot 1\n\
+            size 120 60 0f1722\n\
+            brand 12 12 36 0b111be0 8fc73e7a 1.25 f8fafcff\n";
+        assert!(render(tiny).is_ok());
+
+        // Bad height / args / too many brands
+        assert!(render("gtmap-screenshot 1\nsize 200 100 000000\nbrand 10 10 0 0b111be0 8fc73e7a 1 f8fafcff").is_err());
+        assert!(render("gtmap-screenshot 1\nsize 200 100 000000\nbrand 10 10 5000 0b111be0 8fc73e7a 1 f8fafcff").is_err());
+        assert!(render("gtmap-screenshot 1\nsize 200 100 000000\nbrand 10 10 36 0b111be0 8fc73e7a -1 f8fafcff").is_err());
+        assert!(render("gtmap-screenshot 1\nsize 200 100 000000\nbrand 10 10 36 badcolor 8fc73e7a 1 f8fafcff").is_err());
+        assert!(render("gtmap-screenshot 1\nsize 200 100 000000\nbrand 10 10 36").is_err());
+
+        let mut many_brands = "gtmap-screenshot 1\nsize 400 200 000000\n".to_owned();
+        for _ in 0..=MAX_BRANDS {
+            many_brands.push_str("brand 12 12 36 0b111be0 8fc73e7a 1.25 f8fafcff\n");
+        }
+        assert!(render(&many_brands).is_err());
+    }
+
+    #[test]
+    fn pill_avoids_full_brand_lockup_on_wide_and_narrow_canvases() {
+        // Wide canvas (600x200): pill anchored at (15, 15) must shift right past brand width (~199 px)
+        let wide = "gtmap-screenshot 1\n\
+            size 600 200 0f1722\n\
+            pill 15 15 ffffffe0 ff0000ff 1.5 ff0000ff 1.0 01:00:00 \u{00B7} CS\n\
+            brand 12 12 36 0b111be0 8fc73e7a 1.25 f8fafcff\n";
+        let wide_png = render(wide).unwrap();
+        let mut dec = png::Decoder::new(wide_png.as_slice()).read_info().unwrap();
+        let mut wbuf = vec![0; dec.output_buffer_size()];
+        dec.next_frame(&mut wbuf).unwrap();
+        let wpx = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 600 + x) * 3;
+            [wbuf[i], wbuf[i + 1], wbuf[i + 2]]
+        };
+        // Red pill text must appear to the right of the brand lockup (x >= 198, y < 50), not inside it
+        let shifted_right = (10..55).any(|y| (198..340).any(|x| wpx(x, y)[0] > 200 && wpx(x, y)[2] < 80));
+        assert!(shifted_right, "expected top-left pill to shift right clear of brand lockup on wide canvas");
+
+        // Narrow mobile canvas (360x200): wide pill cannot fit to right of ~199 px brand -> shifts below (y >= 54)
+        let narrow = "gtmap-screenshot 1\n\
+            size 360 200 0f1722\n\
+            pill 15 15 ffffffe0 ff0000ff 1.5 ff0000ff 1.0 02:08:06 \u{00B7} CS \u{00B7} 142 towns\n\
+            brand 12 12 36 0b111be0 8fc73e7a 1.25 f8fafcff\n";
+        let narrow_png = render(narrow).unwrap();
+        let mut dec2 = png::Decoder::new(narrow_png.as_slice()).read_info().unwrap();
+        let mut nbuf = vec![0; dec2.output_buffer_size()];
+        dec2.next_frame(&mut nbuf).unwrap();
+        let npx = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 360 + x) * 3;
+            [nbuf[i], nbuf[i + 1], nbuf[i + 2]]
+        };
+        let shifted_below = (54..100).any(|y| (10..340).any(|x| npx(x, y)[0] > 200 && npx(x, y)[2] < 80));
+        assert!(shifted_below, "expected wide pill on narrow 360px canvas to shift below brand lockup");
+    }
+
+    #[test]
+    fn premultiplied_smooth_resampling_has_zero_dark_fringe_and_caps_legacy_logos() {
+        // 8x8 source: left half opaque white, right half transparent black (0,0,0,0).
+        // Downscaling onto a pure white canvas must produce ZERO dark fringe pixels!
+        let mut src = Vec::with_capacity(8 * 8 * 4);
+        for _y in 0..8 {
+            for x in 0..8 {
+                if x < 4 {
+                    src.extend_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    src.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let img = RgbaImage::from_rgba(8, 8, src);
+        let mut canvas = Canvas::new(16, 16, [255, 255, 255]);
+        canvas.image_smooth(&img, 2.0, 2.0, 5.0, 5.0);
+        let png = canvas.png().unwrap();
+        let mut dec = png::Decoder::new(png.as_slice()).read_info().unwrap();
+        let mut buf = vec![0; dec.output_buffer_size()];
+        dec.next_frame(&mut buf).unwrap();
+        assert!(
+            buf.iter().all(|&c| c == 255),
+            "expected pure white with zero dark transparent-edge fringe",
+        );
+
+        // Legacy logo-only top-left pill avoidance (`66 * scale`) remains intact
+        let legacy = "gtmap-screenshot 1\n\
+            size 400 200 0f1722\n\
+            pill 12 12 ffffffe0 ff0000ff 1.5 ff0000ff 1.0 01:00:00\n\
+            logo 10 10 48 48\n";
+        let legacy_png = render(legacy).unwrap();
+        let mut ldec = png::Decoder::new(legacy_png.as_slice()).read_info().unwrap();
+        let mut lbuf = vec![0; ldec.output_buffer_size()];
+        ldec.next_frame(&mut lbuf).unwrap();
+        let lpx = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 400 + x) * 3;
+            [lbuf[i], lbuf[i + 1], lbuf[i + 2]]
+        };
+        let cleared_legacy_logo = (10..48).any(|y| (66..180).any(|x| lpx(x, y)[0] > 200 && lpx(x, y)[2] < 80));
+        assert!(cleared_legacy_logo, "expected legacy logo-only scene pill to shift past x=66");
+
+        // Excessive legacy logo count rejected
+        let mut many_logos = "gtmap-screenshot 1\nsize 200 100 000000\n".to_owned();
+        for _ in 0..=MAX_LOGOS {
+            many_logos.push_str("logo 10 10 20 20\n");
+        }
+        assert!(render(&many_logos).is_err());
     }
 }
