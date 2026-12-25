@@ -55,6 +55,21 @@ lazy_static! {
         vec!["players.txt", "towns.txt", "alliances.txt", "islands.txt"];
 }
 
+const ALLOWED_CORS_ORIGINS: [&str; 2] = [
+    "https://grasstouchers.gg",
+    "https://map.grasstouchers.gg",
+];
+
+fn build_cors_layer() -> CorsLayer {
+    let origins: Vec<HeaderValue> = ALLOWED_CORS_ORIGINS
+        .iter()
+        .map(|origin| origin.parse::<HeaderValue>().unwrap())
+        .collect();
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([Method::GET, Method::POST])
+}
+
 #[tokio::main]
 async fn main() {
     // Initialize the tracing subscriber
@@ -79,15 +94,7 @@ async fn main() {
         .route("/{server}/capture", get(handle_capture))
         .route("/{server}/minimap/{towns}", get(handle_minimap))
         .route("/{server}/{datafile}", get(handle_request))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(
-                    "https://map.grasstouchers.gg"
-                        .parse::<HeaderValue>()
-                        .unwrap(),
-                )
-                .allow_methods([Method::GET, Method::POST]),
-        )
+        .layer(build_cors_layer())
         .layer(Extension(app_state));
 
     // run our app with hyper, listening globally on port 3000 by default
@@ -805,5 +812,45 @@ mod tests {
             cfg.listing_ttl,
             Duration::from_secs(DEFAULT_LISTING_TTL_SECS)
         );
+    }
+
+    #[tokio::test]
+    async fn cors_allows_root_and_legacy_map_origins_only() {
+        let app = Router::new()
+            .route("/ping", get(|| async { "ok" }))
+            .layer(build_cors_layer());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+        for origin in ALLOWED_CORS_ORIGINS {
+            let resp = client
+                .get(format!("http://{addr}/ping"))
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin),
+            );
+        }
+
+        let blocked = client
+            .get(format!("http://{addr}/ping"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::OK);
+        assert!(blocked.headers().get("access-control-allow-origin").is_none());
+
+        server.abort();
     }
 }
