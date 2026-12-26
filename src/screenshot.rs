@@ -561,7 +561,8 @@ fn compute_brand_layout(
     let wm_x = logo_x + logo_w + ph * gap_ratio;
     // Slight upward optical nudge (-1.5% of badge height) centers lowercase x-height against the logo
     let wm_y = py + (ph - wm_h) * 0.5 - ph * 0.015;
-    let corner_r = (ph * 0.28).min(ph * 0.5);
+    // B1 crisp instrument badge corner (~3px at 36px badge height)
+    let corner_r = (ph * 0.085).clamp(2.0, 6.0).min(ph * 0.5);
 
     BrandLayout {
         px,
@@ -740,7 +741,7 @@ fn draw_pill(
         }
     }
 
-    let corner_r = (6.0 * scale).min(pill_h / 2.0);
+    let corner_r = (pill_h * 0.14).clamp(2.0, 6.0).min(pill_h / 2.0);
     canvas.rounded_rect(px, py, pill_w, pill_h, corner_r, bg, border, border_w);
     canvas.bitmap_text_5x7(px + pad_x, py + pad_y, &rendered_text, pixel_scale, text_rgba);
     Ok(())
