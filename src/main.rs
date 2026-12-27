@@ -70,6 +70,23 @@ fn build_cors_layer() -> CorsLayer {
         .allow_methods([Method::GET, Method::POST])
 }
 
+fn build_router(app_state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(handle_health))
+        .route(
+            "/screenshots",
+            post(handle_screenshot_upload).layer(DefaultBodyLimit::max(MAX_SCREENSHOT_SCENE)),
+        )
+        .route("/screenshots/{file}", get(handle_screenshot))
+        .route("/{server}/world-config.json", get(handle_world_config))
+        .route("/{server}/history", get(handle_history))
+        .route("/{server}/capture", get(handle_capture))
+        .route("/{server}/minimap/{towns}", get(handle_minimap))
+        .route("/{server}/{datafile}", get(handle_request))
+        .layer(build_cors_layer())
+        .layer(Extension(app_state))
+}
+
 #[tokio::main]
 async fn main() {
     // Initialize the tracing subscriber
@@ -82,20 +99,7 @@ async fn main() {
     let listen_address = config.listen_addr.clone();
     let app_state = Arc::new(AppState::new(config).await);
 
-    // Build our application with a route
-    let app = Router::new()
-        .route(
-            "/screenshots",
-            post(handle_screenshot_upload).layer(DefaultBodyLimit::max(MAX_SCREENSHOT_SCENE)),
-        )
-        .route("/screenshots/{file}", get(handle_screenshot))
-        .route("/{server}/world-config.json", get(handle_world_config))
-        .route("/{server}/history", get(handle_history))
-        .route("/{server}/capture", get(handle_capture))
-        .route("/{server}/minimap/{towns}", get(handle_minimap))
-        .route("/{server}/{datafile}", get(handle_request))
-        .layer(build_cors_layer())
-        .layer(Extension(app_state));
+    let app = build_router(app_state);
 
     // run our app with hyper, listening globally on port 3000 by default
     info!("listening on {listen_address}");
@@ -179,6 +183,7 @@ impl ReflectorConfig {
 }
 
 struct AppState {
+    started_at: Instant,
     cache: RwLock<HashMap<String, CacheEntry>>,
     failed_cache: RwLock<HashMap<String, Instant>>,
     /// Immutable per-world speed & unit config JSON, fetched once per world.
@@ -220,6 +225,7 @@ impl AppState {
         );
         fs::create_dir_all(&screenshot_dir).await.unwrap();
         Self {
+            started_at: Instant::now(),
             cache: RwLock::new(HashMap::new()),
             failed_cache: RwLock::new(HashMap::new()),
             world_config_cache: RwLock::new(HashMap::new()),
@@ -230,6 +236,74 @@ impl AppState {
             archive,
         }
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthResponse {
+    status: &'static str,
+    uptime_sec: u64,
+    version: &'static str,
+    cache: HealthCacheInfo,
+    archive: HealthArchiveInfo,
+    screenshots: HealthScreenshotsInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthCacheInfo {
+    ram_entries: usize,
+    ram_capacity: usize,
+    failed_entries: usize,
+    world_configs_cached: usize,
+    expiry_secs: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthArchiveInfo {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthScreenshotsInfo {
+    ready: bool,
+}
+
+async fn handle_health(Extension(state): Extension<Arc<AppState>>) -> Response<Body> {
+    let ram_entries = state.cache.read().await.len();
+    let failed_entries = state.failed_cache.read().await.len();
+    let world_configs_cached = state.world_config_cache.read().await.len();
+    let screenshots_ready = fs::metadata(&state.screenshot_dir)
+        .await
+        .is_ok_and(|meta| meta.is_dir());
+
+    let payload = HealthResponse {
+        status: "ok",
+        uptime_sec: state.started_at.elapsed().as_secs(),
+        version: env!("CARGO_PKG_VERSION"),
+        cache: HealthCacheInfo {
+            ram_entries,
+            ram_capacity: MAX_FILES_IN_RAM_CACHE,
+            failed_entries,
+            world_configs_cached,
+            expiry_secs: state.config.cache_expiry.as_secs(),
+        },
+        archive: HealthArchiveInfo {
+            enabled: state.archive.is_some(),
+        },
+        screenshots: HealthScreenshotsInfo {
+            ready: screenshots_ready,
+        },
+    };
+
+    (
+        StatusCode::OK,
+        AppendHeaders([(header::CACHE_CONTROL, "no-store")]),
+        Json(payload),
+    )
+        .into_response()
 }
 
 struct CacheEntry {
@@ -852,5 +926,111 @@ mod tests {
         assert!(blocked.headers().get("access-control-allow-origin").is_none());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_returns_cache_archive_and_screenshot_readiness() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "gt-reflector-health-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = tmp_base.join("cache");
+        let screenshot_dir = tmp_base.join("screenshots");
+        fs::create_dir_all(&cache_dir).await.unwrap();
+        fs::create_dir_all(&screenshot_dir).await.unwrap();
+
+        let state = Arc::new(AppState {
+            started_at: Instant::now(),
+            cache: RwLock::new(HashMap::new()),
+            failed_cache: RwLock::new(HashMap::new()),
+            world_config_cache: RwLock::new(HashMap::new()),
+            client: Client::new(),
+            config: ReflectorConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                upstream_url_template: DEFAULT_UPSTREAM_URL_TEMPLATE.to_owned(),
+                cache_dir: cache_dir.clone(),
+                cache_expiry: Duration::from_secs(900),
+                capture_max_age: Duration::from_secs(300),
+                listing_ttl: Duration::from_secs(60),
+            },
+            world_config_dir: cache_dir,
+            screenshot_dir: screenshot_dir.clone(),
+            archive: Some(Archive::with_listing_ttl(
+                tmp_base.clone(),
+                Duration::from_secs(60),
+            )),
+        });
+
+        state.cache.write().await.insert(
+            "us145:towns.txt".to_owned(),
+            CacheEntry {
+                data: Bytes::from_static(b"ok"),
+                timestamp: Instant::now(),
+                last_modified: 0,
+            },
+        );
+        state
+            .world_config_cache
+            .write()
+            .await
+            .insert("us145".to_owned(), Bytes::from_static(b"{}"));
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+        let resp = client
+            .get(format!("http://{addr}/health"))
+            .header("Origin", "https://grasstouchers.gg")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://grasstouchers.gg")
+        );
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["cache"]["ramEntries"], 1);
+        assert_eq!(body["cache"]["ramCapacity"], MAX_FILES_IN_RAM_CACHE);
+        assert_eq!(body["cache"]["failedEntries"], 0);
+        assert_eq!(body["cache"]["worldConfigsCached"], 1);
+        assert_eq!(body["cache"]["expirySecs"], 900);
+        assert_eq!(body["archive"]["enabled"], true);
+        assert_eq!(body["screenshots"]["ready"], true);
+
+        // Removing screenshot dir flips screenshots.ready to false without failing /health
+        fs::remove_dir_all(&screenshot_dir).await.unwrap();
+        let resp2 = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let body2: serde_json::Value =
+            serde_json::from_slice(&resp2.bytes().await.unwrap()).unwrap();
+        assert_eq!(body2["screenshots"]["ready"], false);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&tmp_base).await;
     }
 }
