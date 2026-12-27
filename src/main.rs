@@ -2,6 +2,7 @@
 
 mod archive;
 mod canvas;
+mod entity_history;
 mod font5x7;
 mod minimap;
 mod offset_data;
@@ -9,6 +10,9 @@ mod screenshot;
 mod world_config;
 
 use archive::Archive;
+use entity_history::{
+    empty_response_bytes, query_entity_history, EntityHistoryCache, EntityKind, HistoryRange,
+};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, Query},
@@ -80,6 +84,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/screenshots/{file}", get(handle_screenshot))
         .route("/{server}/world-config.json", get(handle_world_config))
         .route("/{server}/history", get(handle_history))
+        .route("/{server}/entity-history", get(handle_entity_history))
         .route("/{server}/capture", get(handle_capture))
         .route("/{server}/minimap/{towns}", get(handle_minimap))
         .route("/{server}/{datafile}", get(handle_request))
@@ -188,6 +193,7 @@ struct AppState {
     failed_cache: RwLock<HashMap<String, Instant>>,
     /// Immutable per-world speed & unit config JSON, fetched once per world.
     world_config_cache: RwLock<HashMap<String, Bytes>>,
+    entity_history_cache: EntityHistoryCache,
     client: Client,
     config: ReflectorConfig,
     /// Persistent directory for write-once `{server}/world-config.json` (GCS mount if configured).
@@ -229,6 +235,7 @@ impl AppState {
             cache: RwLock::new(HashMap::new()),
             failed_cache: RwLock::new(HashMap::new()),
             world_config_cache: RwLock::new(HashMap::new()),
+            entity_history_cache: EntityHistoryCache::new(),
             client,
             config,
             world_config_dir,
@@ -349,6 +356,14 @@ async fn handle_request(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EntityHistoryQuery {
+    town_id: Option<u32>,
+    island_id: Option<u32>,
+    range: Option<String>,
+}
+
 async fn handle_history(
     Path(server): Path<String>,
     Extension(state): Extension<Arc<AppState>>,
@@ -361,6 +376,74 @@ async fn handle_history(
     };
     let snapshots = archive.timeline(&server).await;
     Json(History { server, snapshots }).into_response()
+}
+
+async fn handle_entity_history(
+    Path(server): Path<String>,
+    Query(query): Query<EntityHistoryQuery>,
+    Extension(state): Extension<Arc<AppState>>,
+) -> Response<Body> {
+    if !SERVER_REGEX.is_match(&server) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let server = server.to_ascii_lowercase();
+    let (kind, id) = match (query.town_id, query.island_id) {
+        (Some(tid), None) => (EntityKind::Town, tid),
+        (None, Some(iid)) => (EntityKind::Island, iid),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Specify either townId or islandId" })),
+            )
+                .into_response();
+        }
+    };
+    let Some(range) = HistoryRange::parse(query.range.as_deref()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Range must be 7d, 30d, or all" })),
+        )
+            .into_response();
+    };
+
+    let Some(archive) = &state.archive else {
+        let bytes = empty_response_bytes(&server, kind, id, range, false);
+        return (
+            StatusCode::OK,
+            AppendHeaders([
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ]),
+            bytes,
+        )
+            .into_response();
+    };
+
+    let result = query_entity_history(
+        archive,
+        &state.entity_history_cache,
+        &server,
+        kind,
+        id,
+        range,
+    )
+    .await;
+
+    let cache_control = if result.cacheable {
+        "public, max-age=300"
+    } else {
+        "no-store"
+    };
+
+    (
+        StatusCode::OK,
+        AppendHeaders([
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, cache_control),
+        ]),
+        result.bytes,
+    )
+        .into_response()
 }
 
 /// Immutable per-world speed & unit metadata, fetched once from Grepolis `units.json.gz`
@@ -947,6 +1030,7 @@ mod tests {
             cache: RwLock::new(HashMap::new()),
             failed_cache: RwLock::new(HashMap::new()),
             world_config_cache: RwLock::new(HashMap::new()),
+            entity_history_cache: EntityHistoryCache::new(),
             client: Client::new(),
             config: ReflectorConfig {
                 listen_addr: "127.0.0.1:0".to_owned(),
@@ -1029,6 +1113,102 @@ mod tests {
         let body2: serde_json::Value =
             serde_json::from_slice(&resp2.bytes().await.unwrap()).unwrap();
         assert_eq!(body2["screenshots"]["ready"], false);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&tmp_base).await;
+    }
+
+    #[tokio::test]
+    async fn entity_history_endpoint_validates_params_and_serves_archived_series() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "gtmap-reflector-eh-http-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = tmp_base.join("cache");
+        let screenshot_dir = tmp_base.join("screenshots");
+        fs::create_dir_all(&cache_dir).await.unwrap();
+        fs::create_dir_all(&screenshot_dir).await.unwrap();
+
+        let archive = Archive::with_listing_ttl(tmp_base.clone(), Duration::from_secs(60));
+        let t0 = 1_789_000_000u64;
+        archive
+            .record("us145", "islands.txt", t0, b"77,500,500,17,19,wood,stone\n")
+            .await
+            .unwrap();
+        archive
+            .record("us145", "alliances.txt", t0, b"9,Vanguard,10000,1,1,1\n")
+            .await
+            .unwrap();
+        archive
+            .record("us145", "players.txt", t0, b"5,Zeus,9,4200,1,1\n")
+            .await
+            .unwrap();
+        archive
+            .record("us145", "towns.txt", t0, b"901,5,Olympus,500,500,0,4200\n")
+            .await
+            .unwrap();
+
+        let state = Arc::new(AppState {
+            started_at: Instant::now(),
+            cache: RwLock::new(HashMap::new()),
+            failed_cache: RwLock::new(HashMap::new()),
+            world_config_cache: RwLock::new(HashMap::new()),
+            entity_history_cache: EntityHistoryCache::new(),
+            client: Client::new(),
+            config: ReflectorConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                upstream_url_template: DEFAULT_UPSTREAM_URL_TEMPLATE.to_owned(),
+                cache_dir: cache_dir.clone(),
+                cache_expiry: Duration::from_secs(900),
+                capture_max_age: Duration::from_secs(300),
+                listing_ttl: Duration::from_secs(60),
+            },
+            world_config_dir: cache_dir,
+            screenshot_dir,
+            archive: Some(archive),
+        });
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+
+        // Missing ID -> 400
+        let bad = client
+            .get(format!("http://{addr}/us145/entity-history"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid range -> 400
+        let bad_range = client
+            .get(format!("http://{addr}/us145/entity-history?townId=901&range=99d"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_range.status(), StatusCode::BAD_REQUEST);
+
+        // Valid townId -> 200
+        let ok = client
+            .get(format!("http://{addr}/us145/entity-history?townId=901&range=7d"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&ok.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["kind"], "town");
+        assert_eq!(body["id"], 901);
+        assert_eq!(body["points"][0]["points"], 4200);
+        assert_eq!(body["points"][0]["playerName"], "Zeus");
+        assert_eq!(body["points"][0]["allianceName"], "Vanguard");
 
         server.abort();
         let _ = fs::remove_dir_all(&tmp_base).await;
