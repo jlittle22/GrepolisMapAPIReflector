@@ -1,5 +1,6 @@
 #![warn(clippy::pedantic)]
 
+mod admin;
 mod archive;
 mod canvas;
 mod entity_history;
@@ -9,7 +10,7 @@ mod offset_data;
 mod screenshot;
 mod world_config;
 
-use archive::Archive;
+use archive::{Archive, RecordOutcome};
 use entity_history::{
     empty_response_bytes, query_entity_history, EntityHistoryCache, EntityKind, HistoryRange,
 };
@@ -77,6 +78,20 @@ fn build_cors_layer() -> CorsLayer {
 fn build_router(app_state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(handle_health))
+        .route("/admin/worlds", get(admin::handle_admin_worlds))
+        .route("/admin/worlds/{server}", get(admin::handle_admin_world_detail))
+        .route(
+            "/admin/worlds/{server}/stats",
+            get(admin::handle_admin_world_stats),
+        )
+        .route(
+            "/admin/worlds/{server}/capture",
+            post(admin::handle_admin_world_capture),
+        )
+        .route(
+            "/admin/worlds/{server}/cache-bust",
+            post(admin::handle_admin_world_cache_bust),
+        )
         .route(
             "/screenshots",
             post(handle_screenshot_upload).layer(DefaultBodyLimit::max(MAX_SCREENSHOT_SCENE)),
@@ -124,6 +139,7 @@ struct ReflectorConfig {
     cache_expiry: Duration,
     capture_max_age: Duration,
     listing_ttl: Duration,
+    admin_secret: Option<String>,
 }
 
 impl ReflectorConfig {
@@ -169,6 +185,7 @@ impl ReflectorConfig {
         let cache_expiry = parse_secs("CACHE_EXPIRY_SECS", DEFAULT_CACHE_EXPIRY_SECS);
         let capture_max_age = parse_secs("CAPTURE_MAX_AGE_SECS", DEFAULT_CAPTURE_MAX_AGE_SECS);
         let listing_ttl = parse_secs("LISTING_TTL_SECS", DEFAULT_LISTING_TTL_SECS);
+        let admin_secret = non_empty("REFLECTOR_ADMIN_SECRET");
 
         Self {
             listen_addr,
@@ -177,6 +194,7 @@ impl ReflectorConfig {
             cache_expiry,
             capture_max_age,
             listing_ttl,
+            admin_secret,
         }
     }
 
@@ -685,46 +703,142 @@ async fn snapshot_at(state: &AppState, server: &str, datafile: &str, at: u64) ->
     }
 }
 
-async fn get_live(
+/// Populates the immutable per-world speed & unit config once if not already cached.
+pub(crate) async fn ensure_world_config_cached(state: &AppState, server: &str) -> Option<Bytes> {
+    let server = server.to_ascii_lowercase();
+    if let Some(cached) = state.world_config_cache.read().await.get(&server).cloned() {
+        return Some(cached);
+    }
+    if let Some(stored) = world_config::read_stored(&state.world_config_dir, &server).await {
+        let bytes = Bytes::from(stored);
+        state
+            .world_config_cache
+            .write()
+            .await
+            .insert(server, bytes.clone());
+        return Some(bytes);
+    }
+    let (raw_bytes, _) = fetch_upstream(state, &server, "units.json.gz").await?;
+    let config = world_config::parse_units_json(&server, &raw_bytes).ok()?;
+    let serialized = serde_json::to_vec(&config).ok()?;
+    if let Err(err) = world_config::write_once(&state.world_config_dir, &server, &serialized).await
+    {
+        warn!(result = "warn", reason = "world-config persist failed", %err, server);
+    }
+    let bytes = Bytes::from(serialized);
+    state
+        .world_config_cache
+        .write()
+        .await
+        .insert(server, bytes.clone());
+    Some(bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveFetchSource {
+    RamCache,
+    DiskCache,
+    Upstream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveWriteOutcome {
+    Disabled,
+    Recorded(RecordOutcome),
+    Failed,
+}
+
+pub(crate) struct LiveFetchOutcome {
+    pub data: Bytes,
+    pub last_modified: u64,
+    pub bytes: u64,
+    pub hash: Option<String>,
+    pub source: LiveFetchSource,
+    pub archive_outcome: ArchiveWriteOutcome,
+}
+
+pub(crate) async fn get_live_with_outcome(
     state: &AppState,
     server: &str,
     datafile: &str,
     max_age: Duration,
-) -> Result<(Bytes, u64), StatusCode> {
+    bypass_failed_cache: bool,
+) -> Result<LiveFetchOutcome, StatusCode> {
     let cache_key = format!("{server}/{datafile}");
 
     // Check if there is a cached failure
-    if let Some(failed_response) = get_from_failed_cache(state, &cache_key).await {
-        if failed_response.elapsed() < state.config.cache_expiry {
-            info!(result = "fail", reason = "cache", server, datafile);
-            return Err(StatusCode::BAD_GATEWAY);
+    if !bypass_failed_cache {
+        if let Some(failed_response) = get_from_failed_cache(state, &cache_key).await {
+            if failed_response.elapsed() < state.config.cache_expiry {
+                info!(result = "fail", reason = "cache", server, datafile);
+                return Err(StatusCode::BAD_GATEWAY);
+            }
         }
     }
 
     // Check if response is cached in RAM
-    if let Some(cached) = get_from_ram_cache(state, &cache_key, max_age).await {
-        info!(result = "success", reason = "ram cache", server, datafile);
-        return Ok(cached);
+    if !max_age.is_zero() {
+        if let Some((data, last_modified)) = get_from_ram_cache(state, &cache_key, max_age).await {
+            info!(result = "success", reason = "ram cache", server, datafile);
+            let bytes = data.len() as u64;
+            return Ok(LiveFetchOutcome {
+                data,
+                last_modified,
+                bytes,
+                hash: None,
+                source: LiveFetchSource::RamCache,
+                archive_outcome: ArchiveWriteOutcome::Disabled,
+            });
+        }
+        // Check if response is cached on disk
+        if let Some((data, last_modified)) = get_from_disk_cache(state, &cache_key, max_age).await
+        {
+            info!(result = "success", reason = "file cache", server, datafile);
+            update_ram_cache(state, &cache_key, &data, last_modified).await;
+            let bytes = data.len() as u64;
+            return Ok(LiveFetchOutcome {
+                data,
+                last_modified,
+                bytes,
+                hash: None,
+                source: LiveFetchSource::DiskCache,
+                archive_outcome: ArchiveWriteOutcome::Disabled,
+            });
+        }
     }
-    // Check if response is cached on disk
-    if let Some((data, last_modified)) = get_from_disk_cache(state, &cache_key, max_age).await {
-        info!(result = "success", reason = "file cache", server, datafile);
-        update_ram_cache(state, &cache_key, &data, last_modified).await;
-        return Ok((data, last_modified));
-    }
+
     // Fetch from the external API
     let Some((data, last_modified)) = fetch_upstream(state, server, datafile).await else {
         update_failed_cache(state, &cache_key).await;
         info!(result = "fail", reason = "upstream", server, datafile);
         return Err(StatusCode::BAD_GATEWAY);
     };
-    let (data, last_modified) =
+    let (data, last_modified, archive_outcome) =
         archive_and_pick_newest(state, server, datafile, last_modified, data).await;
     let (data, last_modified) = keep_newer_cached(state, &cache_key, data, last_modified).await;
+    let hash = Some(archive::canonical_hash(&data));
     update_disk_cache(state, &cache_key, &data, last_modified).await;
     update_ram_cache(state, &cache_key, &data, last_modified).await;
+    let bytes = data.len() as u64;
     info!(result = "success", reason = "upstream", server, datafile);
-    Ok((data, last_modified))
+    Ok(LiveFetchOutcome {
+        data,
+        last_modified,
+        bytes,
+        hash,
+        source: LiveFetchSource::Upstream,
+        archive_outcome,
+    })
+}
+
+async fn get_live(
+    state: &AppState,
+    server: &str,
+    datafile: &str,
+    max_age: Duration,
+) -> Result<(Bytes, u64), StatusCode> {
+    let outcome = get_live_with_outcome(state, server, datafile, max_age, false).await?;
+    Ok((outcome.data, outcome.last_modified))
 }
 
 /// `Last-Modified` for a copy upstream generated at `last_modified` (unix seconds), if known.
@@ -745,23 +859,29 @@ async fn archive_and_pick_newest(
     datafile: &str,
     last_modified: u64,
     data: Bytes,
-) -> (Bytes, u64) {
+) -> (Bytes, u64, ArchiveWriteOutcome) {
     let Some(archive) = &state.archive else {
-        return (data, last_modified);
+        return (data, last_modified, ArchiveWriteOutcome::Disabled);
     };
-    match archive.record(server, datafile, last_modified, &data).await {
-        Ok(outcome) => info!(archive = ?outcome, last_modified, server, datafile),
-        Err(err) => warn!(archive = "error", %err, server, datafile),
-    }
+    let recorded = match archive.record(server, datafile, last_modified, &data).await {
+        Ok(outcome) => {
+            info!(archive = ?outcome, last_modified, server, datafile);
+            ArchiveWriteOutcome::Recorded(outcome)
+        }
+        Err(err) => {
+            warn!(archive = "error", %err, server, datafile);
+            ArchiveWriteOutcome::Failed
+        }
+    };
     if let Some(newest) = archive.newest(server, datafile).await {
         if newest.lm > last_modified {
             match archive.read_plain(&newest).await {
-                Ok(newer) => return (newer, newest.lm),
+                Ok(newer) => return (newer, newest.lm, recorded),
                 Err(err) => warn!(archive = "error", %err, server, datafile),
             }
         }
     }
-    (data, last_modified)
+    (data, last_modified, recorded)
 }
 
 /// The archive keeps only one version per 6-hour slot, so it can't stop a lagging node's copy
@@ -1039,6 +1159,7 @@ mod tests {
                 cache_expiry: Duration::from_secs(900),
                 capture_max_age: Duration::from_secs(300),
                 listing_ttl: Duration::from_secs(60),
+                admin_secret: None,
             },
             world_config_dir: cache_dir,
             screenshot_dir: screenshot_dir.clone(),
@@ -1165,6 +1286,7 @@ mod tests {
                 cache_expiry: Duration::from_secs(900),
                 capture_max_age: Duration::from_secs(300),
                 listing_ttl: Duration::from_secs(60),
+                admin_secret: None,
             },
             world_config_dir: cache_dir,
             screenshot_dir,

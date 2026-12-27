@@ -11,12 +11,18 @@ use tokio::{fs, sync::RwLock};
 pub const ISLANDS_FILE: &str = "islands.txt";
 /// islands.txt is archived at most daily, so it doesn't define timeline points; each point
 /// uses whichever islands copy is closest instead.
-const TIMELINE_FILES: [&str; 3] = ["players.txt", "alliances.txt", "towns.txt"];
+pub const TIMELINE_FILES: [&str; 3] = ["players.txt", "alliances.txt", "towns.txt"];
+pub const ALL_DATAFILES: [&str; 4] = [
+    "players.txt",
+    "alliances.txt",
+    "towns.txt",
+    "islands.txt",
+];
 /// Only the islands' town-count column changes between regenerations.
 const ISLANDS_MIN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// Players, alliances and towns are archived at most once per UTC slot of this length
 /// (00:00, 06:00, 12:00, 18:00), and the timeline has at most one point per slot.
-const SNAPSHOT_SLOT_SECS: u64 = 6 * 60 * 60;
+pub const SNAPSHOT_SLOT_SECS: u64 = 6 * 60 * 60;
 const LISTING_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +30,11 @@ pub struct Version {
     /// upstream `Last-Modified`, in unix seconds
     pub lm: u64,
     pub hash: String,
+    pub bytes: u64,
     pub path: PathBuf,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordOutcome {
     Stored,
     Duplicate,
@@ -40,6 +47,7 @@ pub struct Archive {
     dir: PathBuf,
     listing_ttl: Duration,
     listings: RwLock<HashMap<(String, String), (Instant, Vec<Version>)>>,
+    worlds_cache: RwLock<Option<(Instant, Vec<String>)>>,
 }
 
 impl Archive {
@@ -53,11 +61,50 @@ impl Archive {
             dir,
             listing_ttl,
             listings: RwLock::new(HashMap::new()),
+            worlds_cache: RwLock::new(None),
         }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.dir
     }
 
     fn file_dir(&self, server: &str, file: &str) -> PathBuf {
         self.dir.join(server).join(file)
+    }
+
+    /// Lists archived world directories (lowercase `^[a-z]{2}\d{1,3}$`), cached for `listing_ttl`.
+    pub async fn list_worlds(&self) -> Vec<String> {
+        if let Some((listed_at, worlds)) = self.worlds_cache.read().await.as_ref() {
+            if listed_at.elapsed() < self.listing_ttl {
+                return worlds.clone();
+            }
+        }
+        let mut worlds = Vec::new();
+        if let Ok(mut entries) = fs::read_dir(&self.dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let Ok(file_type) = entry.file_type().await else {
+                    continue;
+                };
+                if !file_type.is_dir() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if is_world_dir_name(name) {
+                        worlds.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        worlds.sort_unstable();
+        *self.worlds_cache.write().await = Some((Instant::now(), worlds.clone()));
+        worlds
+    }
+
+    /// Drops cached directory listings for one server (and the world directory index).
+    pub async fn invalidate_server(&self, server: &str) {
+        self.listings.write().await.retain(|(srv, _), _| srv != server);
+        *self.worlds_cache.write().await = None;
     }
 
     /// All versions of a file, oldest first. Listings are cached briefly because the
@@ -107,15 +154,23 @@ impl Archive {
         let path = dir.join(&name);
         // Write under a name `list_versions` ignores, so a half-written object is never read.
         let tmp = dir.join(format!(".{name}.tmp"));
-        fs::write(&tmp, gzip(data)?).await?;
+        let gz = gzip(data)?;
+        let bytes = gz.len() as u64;
+        fs::write(&tmp, &gz).await?;
         fs::rename(&tmp, &path).await?;
 
         let mut updated = existing;
-        updated.push(Version { lm, hash, path });
+        updated.push(Version {
+            lm,
+            hash,
+            bytes,
+            path,
+        });
         self.listings.write().await.insert(
             (server.to_owned(), file.to_owned()),
             (Instant::now(), normalize(updated)),
         );
+        *self.worlds_cache.write().await = None;
         Ok(RecordOutcome::Stored)
     }
 
@@ -189,14 +244,26 @@ async fn list_versions(dir: &Path) -> Vec<Version> {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         if let Some((lm, hash)) = entry.file_name().to_str().and_then(parse_name) {
+            let bytes = entry.metadata().await.map_or(0, |meta| meta.len());
             versions.push(Version {
                 lm,
                 hash,
+                bytes,
                 path: entry.path(),
             });
         }
     }
     normalize(versions)
+}
+
+fn is_world_dir_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 5 {
+        return false;
+    }
+    bytes[0].is_ascii_lowercase()
+        && bytes[1].is_ascii_lowercase()
+        && bytes[2..].iter().all(u8::is_ascii_digit)
 }
 
 /// Sort oldest first and collapse same-content versions (e.g. from two instances racing, or
@@ -208,7 +275,7 @@ fn normalize(mut versions: Vec<Version>) -> Vec<Version> {
     versions
 }
 
-fn resolve_at<'a>(versions: &'a [Version], file: &str, t: u64) -> Option<&'a Version> {
+pub fn resolve_at<'a>(versions: &'a [Version], file: &str, t: u64) -> Option<&'a Version> {
     let at_or_before = versions.iter().rev().find(|v| v.lm <= t);
     if file == ISLANDS_FILE {
         at_or_before.or_else(|| versions.first())
@@ -217,14 +284,14 @@ fn resolve_at<'a>(versions: &'a [Version], file: &str, t: u64) -> Option<&'a Ver
     }
 }
 
-fn slot(lm: u64) -> u64 {
+pub fn slot(lm: u64) -> u64 {
     lm / SNAPSHOT_SLOT_SECS
 }
 
 /// One point per slot, stamped with the newest version in it. The files in a slot can come
 /// from different upstream nodes, up to an hour apart, and older archives hold hourly
 /// versions; stamping with the newest makes the point use each file's latest copy.
-fn timeline_points(per_file: &[Vec<Version>], has_islands: bool) -> Vec<u64> {
+pub fn timeline_points(per_file: &[Vec<Version>], has_islands: bool) -> Vec<u64> {
     if !has_islands {
         return Vec::new();
     }
@@ -250,6 +317,7 @@ mod tests {
         Version {
             lm,
             hash: hash.to_owned(),
+            bytes: 0,
             path: PathBuf::new(),
         }
     }
